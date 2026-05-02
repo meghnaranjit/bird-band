@@ -1,0 +1,346 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Bird Sound Universe</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body { background: #0a0a0f; color: #e0e0e0; font-family: monospace; overflow: hidden; }
+  #canvas { display: block; cursor: crosshair; }
+
+  #tooltip {
+    position: fixed;
+    background: rgba(10,10,20,0.92);
+    border: 1px solid rgba(255,255,255,0.15);
+    border-radius: 6px;
+    padding: 8px 12px;
+    font-size: 12px;
+    pointer-events: none;
+    opacity: 0;
+    transition: opacity 0.1s;
+    max-width: 200px;
+    line-height: 1.6;
+  }
+  #tooltip.visible { opacity: 1; }
+  #tooltip .species { color: #aad4ff; font-weight: bold; }
+  #tooltip .cn { color: #88bbff; font-size: 11px; }
+  #tooltip .meta { color: #888; font-size: 10px; }
+  #tooltip .playing { color: #7fff7f; font-size: 10px; margin-top: 2px; }
+
+  #legend {
+    position: fixed;
+    top: 16px;
+    right: 16px;
+    background: rgba(10,10,20,0.85);
+    border: 1px solid rgba(255,255,255,0.1);
+    border-radius: 6px;
+    padding: 10px 14px;
+    font-size: 11px;
+    max-height: calc(100vh - 32px);
+    overflow-y: auto;
+  }
+  #legend h3 { color: #aaa; font-size: 10px; text-transform: uppercase;
+                letter-spacing: 1px; margin-bottom: 8px; }
+  .legend-item { display: flex; align-items: center; gap: 7px;
+                  margin-bottom: 5px; cursor: pointer; opacity: 0.85; }
+  .legend-item:hover { opacity: 1; }
+  .legend-item.muted { opacity: 0.25; }
+  .dot { width: 8px; height: 8px; border-radius: 50%; flex-shrink: 0; }
+
+  #info {
+    position: fixed;
+    bottom: 16px;
+    left: 16px;
+    font-size: 10px;
+    color: #444;
+  }
+
+  #playing-bar {
+    position: fixed;
+    bottom: 16px;
+    left: 50%;
+    transform: translateX(-50%);
+    background: rgba(10,10,20,0.9);
+    border: 1px solid rgba(127,255,127,0.3);
+    border-radius: 20px;
+    padding: 5px 16px;
+    font-size: 11px;
+    color: #7fff7f;
+    opacity: 0;
+    transition: opacity 0.2s;
+    pointer-events: none;
+  }
+  #playing-bar.visible { opacity: 1; }
+</style>
+</head>
+<body>
+<canvas id="canvas"></canvas>
+<div id="tooltip"></div>
+<div id="legend"><h3>Species</h3><div id="legend-items"></div></div>
+<div id="info">scroll to zoom · drag to pan · hover to play</div>
+<div id="playing-bar" id="playing-bar">▶ playing</div>
+
+<script>
+// ─── constants ──────────────────────────────────────────────────────────────
+const POINT_RADIUS = 2.5;
+const HOVER_RADIUS = 12;   // px to trigger hover
+const PALETTE = [
+  "#4e9af1","#f1724e","#7fff7f","#f1d24e","#c97ef1",
+  "#4ef1c9","#f14e9a","#9af14e","#f19a4e","#4ec9f1",
+  "#f14e4e","#7f7fff","#f1f14e","#4ef17f","#f17f4e",
+  "#4e7ff1","#c9f14e","#f14ec9","#4ef1f1","#f1c94e",
+];
+
+// ─── state ──────────────────────────────────────────────────────────────────
+let points = [];
+let speciesList = [];
+let colorMap = {};
+let mutedSpecies = new Set();
+
+let transform = { x: 0, y: 0, scale: 1 };
+let dragging = false, dragStart = { x: 0, y: 0 }, transformStart = {};
+let hoveredIdx = -1;
+let pinnedIdx = -1;
+
+const canvas = document.getElementById("canvas");
+const ctx = canvas.getContext("2d");
+const tooltip = document.getElementById("tooltip");
+const playingBar = document.getElementById("playing-bar");
+
+// Audio
+const audioCtx = new AudioContext();
+let currentSource = null;
+let playingId = null;
+
+// ─── setup ──────────────────────────────────────────────────────────────────
+function resize() {
+  canvas.width = window.innerWidth;
+  canvas.height = window.innerHeight;
+  draw();
+}
+window.addEventListener("resize", resize);
+
+// ─── data loading ───────────────────────────────────────────────────────────
+async function loadPoints() {
+  const res = await fetch("/points.json");
+  points = await res.json();
+
+  // Assign colors by species
+  speciesList = [...new Set(points.map(p => p.species))].sort();
+  speciesList.forEach((sp, i) => { colorMap[sp] = PALETTE[i % PALETTE.length]; });
+
+  buildLegend();
+  fitToView();
+  draw();
+}
+
+// ─── legend ─────────────────────────────────────────────────────────────────
+function buildLegend() {
+  const container = document.getElementById("legend-items");
+  container.innerHTML = "";
+  speciesList.forEach(sp => {
+    const item = document.createElement("div");
+    item.className = "legend-item";
+    item.dataset.species = sp;
+    item.innerHTML = `<div class="dot" style="background:${colorMap[sp]}"></div>
+      <span>${commonName(sp)}</span>`;
+    item.addEventListener("click", () => toggleMute(sp, item));
+    container.appendChild(item);
+  });
+}
+
+function commonName(species) {
+  const p = points.find(pt => pt.species === species);
+  return p?.cn || species.split(" ")[1] || species;
+}
+
+function toggleMute(sp, el) {
+  if (mutedSpecies.has(sp)) { mutedSpecies.delete(sp); el.classList.remove("muted"); }
+  else { mutedSpecies.add(sp); el.classList.add("muted"); }
+  draw();
+}
+
+// ─── transform helpers ──────────────────────────────────────────────────────
+function fitToView() {
+  const pad = 60;
+  const w = canvas.width - pad * 2;
+  const h = canvas.height - pad * 2;
+  transform = { x: pad, y: pad, scale: Math.min(w, h) };
+}
+
+function toScreen(px, py) {
+  return {
+    x: px * transform.scale + transform.x,
+    y: py * transform.scale + transform.y,
+  };
+}
+
+function toData(sx, sy) {
+  return {
+    x: (sx - transform.x) / transform.scale,
+    y: (sy - transform.y) / transform.scale,
+  };
+}
+
+// ─── drawing ────────────────────────────────────────────────────────────────
+function draw() {
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+  // Draw all points in one pass per species for perf
+  const bySpecies = {};
+  points.forEach((p, i) => {
+    if (mutedSpecies.has(p.species)) return;
+    if (!bySpecies[p.species]) bySpecies[p.species] = [];
+    bySpecies[p.species].push(i);
+  });
+
+  Object.entries(bySpecies).forEach(([sp, idxs]) => {
+    ctx.fillStyle = colorMap[sp];
+    ctx.globalAlpha = 0.55;
+    idxs.forEach(i => {
+      const { x, y } = toScreen(points[i].x, points[i].y);
+      ctx.beginPath();
+      ctx.arc(x, y, POINT_RADIUS, 0, Math.PI * 2);
+      ctx.fill();
+    });
+  });
+
+  // Highlight hovered / pinned
+  ctx.globalAlpha = 1;
+  [pinnedIdx, hoveredIdx].forEach((idx, j) => {
+    if (idx < 0) return;
+    const p = points[idx];
+    const { x, y } = toScreen(p.x, p.y);
+    const r = j === 0 ? 7 : 5;
+    ctx.beginPath();
+    ctx.arc(x, y, r, 0, Math.PI * 2);
+    ctx.fillStyle = colorMap[p.species];
+    ctx.fill();
+    ctx.strokeStyle = "#fff";
+    ctx.lineWidth = 1.5;
+    ctx.stroke();
+  });
+}
+
+// ─── hover detection ────────────────────────────────────────────────────────
+function findNearest(mx, my) {
+  let best = -1, bestDist = HOVER_RADIUS * HOVER_RADIUS;
+  points.forEach((p, i) => {
+    if (mutedSpecies.has(p.species)) return;
+    const { x, y } = toScreen(p.x, p.y);
+    const d = (x - mx) ** 2 + (y - my) ** 2;
+    if (d < bestDist) { bestDist = d; best = i; }
+  });
+  return best;
+}
+
+// ─── audio ──────────────────────────────────────────────────────────────────
+async function playGrain(id) {
+  if (playingId === id) return;
+  if (currentSource) { try { currentSource.stop(); } catch(_) {} }
+
+  playingId = id;
+  playingBar.textContent = "▶ loading…";
+  playingBar.classList.add("visible");
+
+  try {
+    const res = await fetch(`/grain/${id}`);
+    const buf = await res.arrayBuffer();
+    const decoded = await audioCtx.decodeAudioData(buf);
+    const src = audioCtx.createBufferSource();
+    src.buffer = decoded;
+    src.connect(audioCtx.destination);
+    src.start();
+    src.onended = () => {
+      if (playingId === id) {
+        playingId = null;
+        playingBar.classList.remove("visible");
+      }
+    };
+    currentSource = src;
+    playingBar.textContent = "▶ playing";
+  } catch (e) {
+    playingBar.classList.remove("visible");
+    playingId = null;
+  }
+}
+
+// ─── events ─────────────────────────────────────────────────────────────────
+canvas.addEventListener("mousemove", e => {
+  const idx = findNearest(e.clientX, e.clientY);
+
+  if (idx !== hoveredIdx) {
+    hoveredIdx = idx;
+    draw();
+
+    if (idx >= 0) {
+      const p = points[idx];
+      showTooltip(e.clientX, e.clientY, p);
+      playGrain(p.id);
+    } else {
+      tooltip.classList.remove("visible");
+    }
+  } else if (idx >= 0) {
+    // just move tooltip
+    positionTooltip(e.clientX, e.clientY);
+  }
+
+  if (dragging) {
+    transform.x = transformStart.x + (e.clientX - dragStart.x);
+    transform.y = transformStart.y + (e.clientY - dragStart.y);
+    draw();
+  }
+});
+
+canvas.addEventListener("mousedown", e => {
+  dragging = true;
+  dragStart = { x: e.clientX, y: e.clientY };
+  transformStart = { x: transform.x, y: transform.y };
+});
+
+canvas.addEventListener("mouseup", e => {
+  const dx = Math.abs(e.clientX - dragStart.x);
+  const dy = Math.abs(e.clientY - dragStart.y);
+  if (dx < 3 && dy < 3) {
+    // click: pin/unpin
+    const idx = findNearest(e.clientX, e.clientY);
+    pinnedIdx = (idx === pinnedIdx) ? -1 : idx;
+    draw();
+  }
+  dragging = false;
+});
+
+canvas.addEventListener("wheel", e => {
+  e.preventDefault();
+  const factor = e.deltaY < 0 ? 1.12 : 1 / 1.12;
+  const mx = e.clientX, my = e.clientY;
+  transform.x = mx + (transform.x - mx) * factor;
+  transform.y = my + (transform.y - my) * factor;
+  transform.scale *= factor;
+  draw();
+}, { passive: false });
+
+function showTooltip(mx, my, p) {
+  tooltip.innerHTML = `
+    <div class="species">${p.species}</div>
+    <div class="cn">${p.cn}</div>
+    <div class="meta">${p.dur}ms</div>
+    <div class="playing">▶ playing</div>`;
+  tooltip.classList.add("visible");
+  positionTooltip(mx, my);
+}
+
+function positionTooltip(mx, my) {
+  const tw = 200, th = 80;
+  const x = mx + 14 + tw > window.innerWidth ? mx - tw - 8 : mx + 14;
+  const y = my + th > window.innerHeight ? my - th : my;
+  tooltip.style.left = x + "px";
+  tooltip.style.top  = y + "px";
+}
+
+// ─── init ───────────────────────────────────────────────────────────────────
+resize();
+loadPoints();
+</script>
+</body>
+</html>

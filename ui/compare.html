@@ -1,0 +1,384 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Bird Mosaic — Compare</title>
+<style>
+* { box-sizing: border-box; margin: 0; padding: 0; }
+
+body {
+  background: #0a0a0f;
+  color: #ccc;
+  font: 12px/1.4 'SF Mono', 'Fira Mono', monospace;
+  display: flex;
+  flex-direction: column;
+  height: 100vh;
+  overflow: hidden;
+  user-select: none;
+}
+
+header {
+  padding: 8px 16px;
+  font-size: 11px;
+  color: #444;
+  border-bottom: 1px solid #161620;
+  flex-shrink: 0;
+}
+
+#loading {
+  position: fixed; inset: 0;
+  background: rgba(10,10,15,0.95);
+  display: flex; align-items: center; justify-content: center;
+  font-size: 13px; color: #555;
+  z-index: 100;
+  transition: opacity 0.3s;
+}
+#loading.hidden { opacity: 0; pointer-events: none; }
+
+.tracks {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.track {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
+
+.track + .track {
+  border-top: 1px solid #161620;
+}
+
+.track-bar {
+  padding: 4px 12px;
+  font-size: 10px;
+  color: #555;
+  background: #0c0c14;
+  border-bottom: 1px solid #161620;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.track-bar .label { color: #888; }
+.track-bar .dur   { color: #444; margin-left: auto; }
+
+.canvas-wrap {
+  flex: 1;
+  position: relative;
+  min-height: 0;
+  overflow: hidden;
+}
+
+canvas {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  cursor: crosshair;
+  display: block;
+}
+
+.playhead-line {
+  position: absolute;
+  top: 0; bottom: 0;
+  width: 1px;
+  background: rgba(100, 180, 255, 0.75);
+  pointer-events: none;
+  box-shadow: 0 0 6px rgba(100,180,255,0.35);
+  will-change: left;
+}
+
+footer {
+  flex-shrink: 0;
+  padding: 8px 16px;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  border-top: 1px solid #161620;
+  background: #0c0c14;
+}
+
+.btn {
+  background: #1a1a28;
+  border: 1px solid #2a2a3e;
+  color: #999;
+  padding: 4px 14px;
+  cursor: pointer;
+  font: 11px monospace;
+  border-radius: 3px;
+}
+.btn:hover { background: #22223a; color: #ccc; }
+.btn.active { border-color: #5a9fd4; color: #5a9fd4; }
+
+#time { color: #555; font-size: 11px; }
+#hint { color: #2a2a3e; font-size: 10px; margin-left: auto; }
+</style>
+</head>
+<body>
+
+<header>bird mosaic — waveform compare</header>
+
+<div id="loading">loading audio…</div>
+
+<div class="tracks">
+  <div class="track">
+    <div class="track-bar">
+      <span class="label">original</span>
+      <span class="dur" id="dur-orig"></span>
+    </div>
+    <div class="canvas-wrap" id="wrap-orig">
+      <canvas id="cv-orig"></canvas>
+      <div class="playhead-line" id="ph-orig"></div>
+    </div>
+  </div>
+
+  <div class="track">
+    <div class="track-bar">
+      <span class="label">bird mosaic</span>
+      <span class="dur" id="dur-bird"></span>
+    </div>
+    <div class="canvas-wrap" id="wrap-bird">
+      <canvas id="cv-bird"></canvas>
+      <div class="playhead-line" id="ph-bird"></div>
+    </div>
+  </div>
+</div>
+
+<footer>
+  <button class="btn" id="play-btn">▶  play</button>
+
+  <button class="btn active" id="src-orig-btn" title="Listen to original">orig</button>
+  <button class="btn" id="src-bird-btn" title="Listen to bird mosaic">bird</button>
+
+  <span id="time">0:00 / 0:00</span>
+  <span id="hint">space · click to seek · ←→ ±5s</span>
+</footer>
+
+<script>
+// ── Audio context ─────────────────────────────────────────────────────────────
+const actx = new AudioContext();
+let bufOrig = null, bufBird = null;
+let activeSrc = 'orig';   // which buffer is actually audible
+
+let srcNode   = null;     // single active AudioBufferSourceNode
+let gainNode  = actx.createGain();
+gainNode.connect(actx.destination);
+
+let isPlaying   = false;
+let startCtx    = 0;      // actx.currentTime when play started
+let startOffset = 0;      // seconds into whichever buffer is active
+let duration    = 0;      // of the active buffer
+let rafId       = null;
+
+// ── Source selection ──────────────────────────────────────────────────────────
+function setSource(src) {
+  const wasPlaying = isPlaying;
+  const pos = currentPos();
+  if (wasPlaying) _stop();
+  activeSrc = src;
+  duration  = activeSrc === 'orig' ? bufOrig.duration : bufBird.duration;
+  document.getElementById('src-orig-btn').classList.toggle('active', src === 'orig');
+  document.getElementById('src-bird-btn').classList.toggle('active', src === 'bird');
+  startOffset = Math.min(pos, duration);
+  if (wasPlaying) _play(startOffset);
+  else updatePlayhead();
+}
+
+document.getElementById('src-orig-btn').addEventListener('click', () => setSource('orig'));
+document.getElementById('src-bird-btn').addEventListener('click', () => setSource('bird'));
+
+// ── Transport ─────────────────────────────────────────────────────────────────
+function currentPos() {
+  if (!isPlaying) return startOffset;
+  return startOffset + (actx.currentTime - startCtx);
+}
+
+function _stop() {
+  if (srcNode) { try { srcNode.stop(); } catch(e){} srcNode.disconnect(); srcNode = null; }
+  isPlaying = false;
+  document.getElementById('play-btn').textContent = '▶  play';
+  if (rafId) { cancelAnimationFrame(rafId); rafId = null; }
+}
+
+function _play(offset) {
+  if (actx.state === 'suspended') actx.resume();
+  srcNode = actx.createBufferSource();
+  srcNode.buffer = activeSrc === 'orig' ? bufOrig : bufBird;
+  srcNode.connect(gainNode);
+  const when = actx.currentTime + 0.01;
+  srcNode.start(when, offset);
+  startCtx    = when;
+  startOffset = offset;
+  isPlaying   = true;
+  document.getElementById('play-btn').textContent = '⏸  pause';
+  if (rafId) cancelAnimationFrame(rafId);
+  rafId = requestAnimationFrame(tick);
+  srcNode.onended = () => {
+    if (isPlaying) { _stop(); startOffset = 0; updatePlayhead(); }
+  };
+}
+
+function togglePlay() {
+  if (!bufOrig || !bufBird) return;
+  if (isPlaying) { startOffset = currentPos(); _stop(); updatePlayhead(); }
+  else { _play(startOffset >= duration ? 0 : startOffset); }
+}
+
+function seekTo(frac) {
+  const offset = Math.max(0, Math.min(frac * duration, duration - 0.01));
+  if (isPlaying) { _stop(); _play(offset); }
+  else { startOffset = offset; updatePlayhead(); }
+}
+
+// ── Click to seek ─────────────────────────────────────────────────────────────
+for (const id of ['wrap-orig', 'wrap-bird']) {
+  document.getElementById(id).addEventListener('click', e => {
+    const r = e.currentTarget.getBoundingClientRect();
+    seekTo((e.clientX - r.left) / r.width);
+  });
+}
+
+// ── Keyboard ──────────────────────────────────────────────────────────────────
+document.addEventListener('keydown', e => {
+  if (e.code === 'Space' && e.target.tagName !== 'BUTTON') { e.preventDefault(); togglePlay(); }
+  if (e.code === 'ArrowLeft')  seekTo(Math.max(0, currentPos() - 5) / duration);
+  if (e.code === 'ArrowRight') seekTo(Math.min(duration - 0.01, currentPos() + 5) / duration);
+});
+document.getElementById('play-btn').addEventListener('click', togglePlay);
+
+// ── Playhead + time ───────────────────────────────────────────────────────────
+function fmtTime(s) {
+  s = Math.max(0, s);
+  const m = Math.floor(s / 60);
+  return `${m}:${String(Math.floor(s % 60)).padStart(2,'0')}`;
+}
+
+function updatePlayhead() {
+  const pos  = Math.min(currentPos(), duration);
+  const frac = duration > 0 ? pos / duration : 0;
+  for (const id of ['wrap-orig', 'wrap-bird']) {
+    const wrap = document.getElementById(id);
+    const ph   = wrap.querySelector('.playhead-line');
+    ph.style.left = (frac * wrap.clientWidth) + 'px';
+  }
+  document.getElementById('time').textContent = `${fmtTime(pos)} / ${fmtTime(duration)}`;
+}
+
+function tick() {
+  updatePlayhead();
+  if (isPlaying) rafId = requestAnimationFrame(tick);
+}
+
+// ── Waveform rendering ────────────────────────────────────────────────────────
+function drawWaveform(canvas, buffer) {
+  const dpr  = window.devicePixelRatio || 1;
+  const wrap = canvas.parentElement;
+  const w    = Math.floor(wrap.clientWidth  * dpr);
+  const h    = Math.floor(wrap.clientHeight * dpr);
+  if (w <= 0 || h <= 0) return;
+
+  canvas.width  = w;
+  canvas.height = h;
+  // reset CSS size so it fills the container
+  canvas.style.width  = wrap.clientWidth  + 'px';
+  canvas.style.height = wrap.clientHeight + 'px';
+
+  const gc  = canvas.getContext('2d');
+  const ch  = buffer.getChannelData(0);
+  const n   = ch.length;
+  const mid = h / 2;
+  const amp = mid * 0.85;
+
+  // Build min/max envelope per pixel column
+  const loArr = new Float32Array(w);
+  const hiArr = new Float32Array(w);
+  for (let col = 0; col < w; col++) {
+    const s0 = Math.floor( col      / w * n);
+    const s1 = Math.floor((col + 1) / w * n);
+    let lo = 0, hi = 0;
+    for (let i = s0; i < s1; i++) {
+      const v = ch[i];
+      if (v < lo) lo = v;
+      if (v > hi) hi = v;
+    }
+    loArr[col] = lo;
+    hiArr[col] = hi;
+  }
+
+  gc.clearRect(0, 0, w, h);
+
+  // Center line
+  gc.strokeStyle = '#161620';
+  gc.lineWidth = 1;
+  gc.beginPath(); gc.moveTo(0, mid); gc.lineTo(w, mid); gc.stroke();
+
+  // Filled envelope
+  gc.fillStyle = '#1e3a52';
+  gc.beginPath();
+  gc.moveTo(0, mid);
+  for (let x = 0; x < w; x++) gc.lineTo(x, mid - hiArr[x] * amp);
+  gc.lineTo(w, mid);
+  for (let x = w - 1; x >= 0; x--) gc.lineTo(x, mid - loArr[x] * amp);
+  gc.closePath();
+  gc.fill();
+
+  // Bright positive edge
+  gc.strokeStyle = '#3a7aaa';
+  gc.lineWidth = 1;
+  gc.beginPath();
+  for (let x = 0; x < w; x++) {
+    const y = mid - hiArr[x] * amp;
+    x === 0 ? gc.moveTo(x, y) : gc.lineTo(x, y);
+  }
+  gc.stroke();
+}
+
+function redraw() {
+  if (bufOrig) drawWaveform(document.getElementById('cv-orig'), bufOrig);
+  if (bufBird) drawWaveform(document.getElementById('cv-bird'), bufBird);
+}
+
+window.addEventListener('resize', redraw);
+
+// ── Load audio ────────────────────────────────────────────────────────────────
+async function fetchDecode(url, label) {
+  document.getElementById('loading').textContent = `loading ${label}…`;
+  const resp = await fetch(url);
+  if (!resp.ok) throw new Error(`${url}: HTTP ${resp.status}`);
+  const ab   = await resp.arrayBuffer();
+  return actx.decodeAudioData(ab);
+}
+
+async function init() {
+  try {
+    bufOrig = await fetchDecode('/audio/orig', 'original');
+    bufBird = await fetchDecode('/audio/bird', 'bird mosaic');
+  } catch(e) {
+    document.getElementById('loading').textContent = `error: ${e.message}`;
+    return;
+  }
+
+  duration = bufOrig.duration;
+  document.getElementById('dur-orig').textContent = fmtTime(bufOrig.duration);
+  document.getElementById('dur-bird').textContent = fmtTime(bufBird.duration);
+
+  // Let layout settle before measuring canvas container sizes
+  requestAnimationFrame(() => {
+    requestAnimationFrame(() => {
+      redraw();
+      document.getElementById('loading').classList.add('hidden');
+      updatePlayhead();
+    });
+  });
+}
+
+init();
+</script>
+</body>
+</html>

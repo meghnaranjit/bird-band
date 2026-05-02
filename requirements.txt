@@ -1,0 +1,15 @@
+librosa>=0.11
+soundfile>=0.12
+birdnetlib>=0.18
+umap-learn>=0.5
+faiss-cpu>=1.7
+numpy>=1.24
+scipy>=1.10
+pandas>=2.0
+scikit-learn>=1.3
+requests>=2.31
+tqdm>=4.65
+matplotlib>=3.7
+fastapi>=0.100
+uvicorn>=0.23
+noisereduce>=3.0

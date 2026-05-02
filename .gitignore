@@ -1,0 +1,22 @@
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+
+# Generated corpus data — too large for git/LFS, re-run pipeline to regenerate
+data/raw/
+data/grains/
+data/metadata.csv
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Claude internal
+.claude/
+
+# Editor
+.idea/
+.vscode/
